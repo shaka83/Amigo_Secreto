@@ -85,6 +85,12 @@ a.btn{text-decoration:none;display:inline-block}
 .result .btns{display:flex;gap:8px}
 .note{background:#fff3d6;border-left:5px solid var(--gold);border-radius:10px;padding:12px 14px;font-size:.9rem;margin:16px 0}
 
+/* grupo */
+.sub{font-family:var(--serif);font-size:1.1rem;margin:22px 0 8px}
+.linkbox{display:flex;gap:8px}.linkbox input{font-size:.8rem}
+.pin{font-family:ui-monospace,Menlo,monospace;font-weight:800;letter-spacing:.2em;background:var(--cream);border:2px dashed var(--gold);
+  border-radius:10px;padding:6px 12px;cursor:pointer;user-select:none;min-width:76px;text-align:center}
+#gerr .err{margin-top:12px}
 /* revelación */
 .reveal{text-align:center;color:var(--cream)}
 .reveal .hello{font-family:var(--serif);font-size:clamp(1.6rem,5vw,2.4rem);margin:8px 0}
@@ -152,15 +158,30 @@ function shuffle(a) {
   }
   return a;
 }
-const b64e = obj => {
-  const bytes = new TextEncoder().encode(JSON.stringify(obj));
+const bytesToB64 = bytes => {
   let bin = ''; bytes.forEach(b => bin += String.fromCharCode(b));
   return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 };
-const b64d = str => {
-  const bin = atob(str.replace(/-/g, '+').replace(/_/g, '/'));
-  return JSON.parse(new TextDecoder().decode(Uint8Array.from(bin, c => c.charCodeAt(0))));
+const b64ToBytes = str => Uint8Array.from(atob(str.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+const b64e = obj => bytesToB64(new TextEncoder().encode(JSON.stringify(obj)));
+const b64d = str => JSON.parse(new TextDecoder().decode(b64ToBytes(str)));
+
+/* cifrado: cada resultado se protege con el PIN de su dueño (PBKDF2 + AES-GCM) */
+const deriveKey = async (pin, salt) => {
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pin), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: 150000, hash: 'SHA-256' }, base,
+    { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
 };
+const seal = async (pin, obj) => {
+  const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await deriveKey(pin, salt), new TextEncoder().encode(JSON.stringify(obj)));
+  return { s: bytesToB64(salt), i: bytesToB64(iv), x: bytesToB64(new Uint8Array(ct)) };
+};
+const unseal = async (pin, e) => {
+  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64ToBytes(e.i) }, await deriveKey(pin, b64ToBytes(e.s)), b64ToBytes(e.x));
+  return JSON.parse(new TextDecoder().decode(pt));
+};
+const newPin = () => String(crypto.getRandomValues(new Uint32Array(1))[0] % 10000).padStart(4, '0');
 const fmtDate = d => {
   if (!d) return '';
   const [y, m, day] = d.split('-').map(Number);
@@ -193,10 +214,11 @@ const KEY = 'amigo-secreto-v1';
 const blank = () => ({
   step: 1, ev: { name: '', date: '', budget: '', currency: '$', message: '' },
   people: [{ id: uid(), name: '', wish: '' }, { id: uid(), name: '', wish: '' }, { id: uid(), name: '', wish: '' }],
-  excl: {}, links: null, error: ''
+  excl: {}, link: null, pins: {}, error: ''
 });
 let S = blank();
 try { const raw = localStorage.getItem(KEY); if (raw) S = { ...blank(), ...JSON.parse(raw), error: '' }; } catch (e) {}
+if (S.step === 3 && !S.link) S.step = 2;
 const save = () => { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {} };
 
 /* ---------- vistas ---------- */
@@ -264,35 +286,55 @@ function viewPeople() {
   </section>`;
 }
 
-function linkFor(p, targetId) {
-  const t = S.people.find(x => x.id === targetId);
-  const payload = {
-    f: p.name.trim(), t: t.name.trim(), w: t.wish.trim(),
-    e: S.ev.name.trim(), d: S.ev.date, b: S.ev.budget, c: S.ev.currency, m: S.ev.message.trim()
-  };
-  return location.href.split('#')[0] + '#/r/' + b64e(payload);
+async function buildLink(res) {
+  S.people.forEach(p => { if (!S.pins[p.id]) S.pins[p.id] = newPin(); });
+  const entries = await Promise.all(S.people.map(async p => {
+    const t = S.people.find(x => x.id === res[p.id]);
+    return { n: p.name.trim(), ...await seal(S.pins[p.id], { t: t.name.trim(), w: t.wish.trim() }) };
+  }));
+  const payload = { e: S.ev.name.trim(), d: S.ev.date, b: S.ev.budget, c: S.ev.currency, m: S.ev.message.trim(), p: entries };
+  S.link = location.href.split('#')[0] + '#/g/' + b64e(payload);
 }
 
 function viewResult() {
+  const title = S.ev.name.trim() || 'Amigo Secreto';
+  const groupMsg = `🎁 ¡Ya se hizo el sorteo de "${title}"! Entra a este enlace, elige tu nombre y escribe tu PIN para descubrir a quién le regalas (es secreto): ${S.link}`;
   const rows = S.people.map((p, i) => {
-    const url = S.links[p.id];
-    const msg = `🎁 Hola ${p.name.trim()}! Ya se hizo el sorteo de "${S.ev.name.trim() || 'Amigo Secreto'}". Descubre a quién le regalas aquí (¡es secreto!): ${url}`;
+    const pinMsg = `🔑 Tu PIN para el amigo secreto "${title}" es: ${S.pins[p.id]}. Úsalo en el enlace del grupo. ¡No se lo muestres a nadie!`;
     return `<div class="result">
       <div class="who"><div class="avatar" style="background:${colorOf(i)}">${esc(p.name.trim()[0].toUpperCase())}</div>${esc(p.name.trim())}</div>
-      <div class="btns">
-        <a class="btn sm" target="_blank" rel="noopener" href="https://wa.me/?text=${encodeURIComponent(msg)}">WhatsApp</a>
-        <button class="btn ghost sm copy" data-id="${p.id}">Copiar enlace</button>
-      </div>
+      <div class="btns"><span class="pin" data-pin="${p.id}" title="Toca para ver u ocultar">••••</span>
+        <a class="btn sm" target="_blank" rel="noopener" href="https://wa.me/?text=${encodeURIComponent(pinMsg)}">Enviar PIN</a></div>
     </div>`;
   }).join('');
   return `${stepper()}
   <section class="card">
     <h2>¡Sorteo listo! 🎉</h2>
-    <p class="lead">Envía a cada persona su enlace privado. Al abrirlo verá un sobre sellado con su amigo secreto.</p>
-    <div class="note"><b>Tip:</b> no abras los enlaces de otros si quieres llevarte tú también la sorpresa. Quien tenga un enlace puede ver ese resultado, así que envíalo solo a su dueño.</div>
+    <p class="lead">Comparte <b>un solo enlace</b> con todo el grupo y entrégale a cada persona su PIN.</p>
+    <h3 class="sub">1. Enlace del grupo</h3>
+    <div class="linkbox"><input id="glink" readonly value="${esc(S.link)}" aria-label="Enlace del grupo">
+      <button class="btn ghost sm" id="copy">Copiar</button></div>
+    <p style="margin:10px 0 0"><a class="btn sm" target="_blank" rel="noopener" href="https://wa.me/?text=${encodeURIComponent(groupMsg)}">Compartir por WhatsApp</a></p>
+    <h3 class="sub">2. PIN de cada persona</h3>
+    <p class="hint" style="margin:0 0 10px">Envía cada PIN en un mensaje privado. Sin su PIN nadie puede ver el resultado de otra persona.</p>
     ${rows}
+    <div class="note"><b>Tip:</b> si quieres llevarte la sorpresa, no revises los PIN de los demás ni abras sus sobres. Como organizador, tú podrías ver todos los resultados.</div>
     <div class="actions"><button class="btn ghost" id="back">← Editar</button><button class="btn gold" id="redo">🔄 Volver a sortear</button></div>
     <p class="hint" style="text-align:center;margin-top:18px"><button class="btn ghost sm" id="reset">Empezar un grupo nuevo</button></p>
+  </section>`;
+}
+
+function viewGate(d) {
+  return `<section class="card">
+    <span class="tag">${esc(d.e || 'Amigo Secreto')}</span>
+    <h2>¿Quién eres?</h2>
+    <p class="lead">Elige tu nombre y escribe el PIN que te envió el organizador.</p>
+    <label for="who">Tu nombre</label>
+    <select id="who">${d.p.map((x, i) => `<option value="${i}">${esc(x.n)}</option>`).join('')}</select>
+    <label for="pin">Tu PIN (4 dígitos)</label>
+    <input id="pin" inputmode="numeric" pattern="[0-9]*" maxlength="4" autocomplete="off" placeholder="••••">
+    <div id="gerr"></div>
+    <div class="actions"><span></span><button class="btn" id="open">Abrir mi sobre 💌</button></div>
   </section>`;
 }
 
@@ -317,21 +359,41 @@ function viewReveal(d) {
 }
 
 /* ---------- eventos ---------- */
+function mountEnvelope() {
+  const env = $('#env');
+  const open = () => {
+    if (env.classList.contains('open')) return;
+    env.classList.add('open'); burst();
+    setTimeout(() => $('#info').classList.add('show'), 1100);
+  };
+  env.addEventListener('click', open);
+  env.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } });
+}
+
 function render() {
   const h = location.hash;
-  if (h.startsWith('#/r/')) {
+  if (h.startsWith('#/g/')) {
     let d; try { d = b64d(h.slice(4)); } catch (e) { d = null; }
     $('#tagline').textContent = 'Tu sorpresa te espera';
-    if (!d || !d.f || !d.t) { app.innerHTML = `<section class="card"><h2>Enlace no válido</h2><p class="lead">Pídele a quien organizó el sorteo que te reenvíe tu enlace.</p></section>`; return; }
-    app.innerHTML = viewReveal(d);
-    const env = $('#env');
-    const open = () => {
-      if (env.classList.contains('open')) return;
-      env.classList.add('open'); burst();
-      setTimeout(() => $('#info').classList.add('show'), 1100);
+    if (!d || !Array.isArray(d.p) || !d.p.length) { app.innerHTML = `<section class="card"><h2>Enlace no válido</h2><p class="lead">Pídele a quien organizó el sorteo que te reenvíe el enlace del grupo.</p></section>`; return; }
+    if (!window.crypto || !crypto.subtle) { app.innerHTML = `<section class="card"><h2>Navegador no compatible</h2><p class="lead">Abre el enlace en Chrome o Safari actualizado.</p></section>`; return; }
+    app.innerHTML = viewGate(d);
+    const go = async () => {
+      const pin = $('#pin').value.trim(), btn = $('#open'), err = $('#gerr');
+      if (!/^\d{4}$/.test(pin)) { err.innerHTML = '<div class="err">El PIN tiene 4 dígitos.</div>'; return; }
+      btn.disabled = true; btn.textContent = 'Abriendo…'; err.innerHTML = '';
+      const e = d.p[+$('#who').value];
+      try {
+        const r = await unseal(pin, e);
+        app.innerHTML = viewReveal({ f: e.n, t: r.t, w: r.w, e: d.e, d: d.d, b: d.b, c: d.c, m: d.m });
+        mountEnvelope();
+      } catch (x) {
+        btn.disabled = false; btn.textContent = 'Abrir mi sobre 💌';
+        err.innerHTML = '<div class="err">PIN incorrecto para ese nombre. Revisa que elegiste tu nombre.</div>';
+      }
     };
-    env.addEventListener('click', open);
-    env.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } });
+    $('#open').onclick = go;
+    $('#pin').addEventListener('keydown', e => { if (e.key === 'Enter') go(); });
     return;
   }
   $('#tagline').textContent = 'Sorteo con enlaces privados, sin registros ni cuentas.';
@@ -401,27 +463,31 @@ function bind() {
       }
     });
     $('#add').onclick = () => { S.people.push({ id: uid(), name: '', wish: '' }); S.error = ''; save(); render(); const n = document.querySelectorAll('.p-name'); n[n.length - 1].focus(); };
-    $('#go').onclick = () => {
+    $('#go').onclick = async () => {
       const names = S.people.map(p => p.name.trim().toLowerCase());
       if (names.some(n => !n)) { S.error = 'Todos los participantes necesitan un nombre.'; save(); return render(); }
       if (new Set(names).size !== names.length) { S.error = 'Hay nombres repetidos. Distínguelos (ej. "Ana R." y "Ana M.").'; save(); return render(); }
       const res = draw(S.people, S.excl);
       if (!res) { S.error = 'Con esas exclusiones no es posible sortear. Quita alguna e inténtalo de nuevo.'; save(); return render(); }
-      S.links = {}; S.people.forEach(p => S.links[p.id] = linkFor(p, res[p.id]));
+      if (!window.crypto || !crypto.subtle) { S.error = 'Tu navegador no permite cifrar. Usa Chrome o Safari actualizado.'; save(); return render(); }
+      S.pins = {}; await buildLink(res);
       burst(); goto(3);
     };
   }
 
   if (S.step === 3) {
-    app.querySelectorAll('.copy').forEach(b => b.onclick = async () => {
-      try { await navigator.clipboard.writeText(S.links[b.dataset.id]); b.textContent = '¡Copiado ✓!'; }
-      catch (e) { prompt('Copia tu enlace:', S.links[b.dataset.id]); }
-      setTimeout(() => b.textContent = 'Copiar enlace', 1800);
+    $('#copy').onclick = async e => {
+      try { await navigator.clipboard.writeText(S.link); e.target.textContent = '¡Copiado ✓!'; }
+      catch (x) { $('#glink').select(); }
+      setTimeout(() => e.target.textContent = 'Copiar', 1800);
+    };
+    $('#glink').onclick = e => e.target.select();
+    app.querySelectorAll('.pin').forEach(el => el.onclick = () => {
+      el.textContent = el.textContent === '••••' ? S.pins[el.dataset.pin] : '••••';
     });
-    $('#redo').onclick = () => {
+    $('#redo').onclick = async () => {
       const res = draw(S.people, S.excl);
-      S.links = {}; S.people.forEach(p => S.links[p.id] = linkFor(p, res[p.id]));
-      save(); render(); burst();
+      await buildLink(res); save(); render(); burst();
     };
     $('#reset').onclick = () => { if (confirm('¿Borrar este grupo y empezar de cero?')) { S = blank(); save(); render(); } };
   }
