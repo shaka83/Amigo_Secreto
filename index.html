@@ -293,7 +293,7 @@ async function buildLink(res) {
     return { n: p.name.trim(), ...await seal(S.pins[p.id], { t: t.name.trim(), w: t.wish.trim() }) };
   }));
   const payload = { e: S.ev.name.trim(), d: S.ev.date, b: S.ev.budget, c: S.ev.currency, m: S.ev.message.trim(), p: entries };
-  S.link = location.href.split('#')[0] + '#/g/' + b64e(payload);
+  S.link = location.href.split('#')[0].split('?')[0] + '?g=' + b64e(payload);
 }
 
 function viewResult() {
@@ -372,8 +372,9 @@ function mountEnvelope() {
 
 function render() {
   const h = location.hash;
-  if (h.startsWith('#/g/')) {
-    let d; try { d = b64d(h.slice(4)); } catch (e) { d = null; }
+  const gp = new URLSearchParams(location.search).get('g') || (h.startsWith('#/g/') ? h.slice(4) : null);
+  if (gp) {
+    let d; try { d = b64d(gp); } catch (e) { d = null; }
     $('#tagline').textContent = 'Tu sorpresa te espera';
     if (!d || !Array.isArray(d.p) || !d.p.length) { app.innerHTML = `<section class="card"><h2>Enlace no válido</h2><p class="lead">Pídele a quien organizó el sorteo que te reenvíe el enlace del grupo.</p></section>`; return; }
     if (!window.crypto || !crypto.subtle) { app.innerHTML = `<section class="card"><h2>Navegador no compatible</h2><p class="lead">Abre el enlace en Chrome o Safari actualizado.</p></section>`; return; }
